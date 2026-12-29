@@ -1,0 +1,91 @@
+diff --git a/lsplant/src/main/jni/lsplant.cc b/lsplant/src/main/jni/lsplant.cc
+index 2cd2229..f134814 100644
+--- a/lsplant/src/main/jni/lsplant.cc
++++ b/lsplant/src/main/jni/lsplant.cc
+@@ -11,6 +11,7 @@ module;
+ #include <syscall.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <bit>
+@@ -349,6 +350,50 @@ bool InitNative(JNIEnv *env, const HookHandler &handler) {
+     return true;
+ }
+ 
++constexpr auto kResolveSelfName = "lsplant_resolve_self";
++
++// DexCache::SetResolvedType() stores every method of a class into resolved_methods_array at that
++// method's own dex_method_index, unchecked, whenever a class is resolved through its own DexCache.
++// Once DoHook() has run, the backup in our generated class carries the index of the *target's* dex,
++// which is out of bounds for the tiny generated dex. Resolve the type while every index is still
++// valid: small dex files use full arrays without eviction, so ART should not store it again.
++void PrefillOwnType(JNIEnv *env, jclass built_class) {
++    if (GetAndroidApiLevel() < kSdkUpsideDownCake) return;
++
++    // Diagnostics only: tells whether ART had left the table empty before the hook.
++    static const auto fields = [env] {
++        std::pair<jfieldID, jfieldID> out{nullptr, nullptr};
++        auto class_class = JNI_FindClass(env, "java/lang/Class");
++        auto dex_cache_class = JNI_FindClass(env, "java/lang/DexCache");
++        if (class_class && dex_cache_class) {
++            out.first = env->GetFieldID(class_class.get(), "dexCache", "Ljava/lang/Object;");
++            if (env->ExceptionCheck()) env->ExceptionClear();
++            out.second = env->GetFieldID(dex_cache_class.get(), "resolvedTypesArray", "J");
++            if (env->ExceptionCheck()) env->ExceptionClear();
++        }
++        return out;
++    }();
++    if (fields.first && fields.second) {
++        ScopedLocalRef<jobject> dex_cache{env, env->GetObjectField(built_class, fields.first)};
++        if (dex_cache && env->GetLongField(dex_cache.get(), fields.second) == 0) {
++            LOGW("prefill: resolved type table was empty before hooking");
++        }
++    }
++
++    auto signature = "()L" + generated_class_name + ";";
++    std::replace(signature.begin(), signature.end(), '.', '/');
++    auto self_method = JNI_GetStaticMethodID(env, built_class, kResolveSelfName, signature);
++    if (!self_method) {
++        LOGE("prefill: self method not found");
++        return;
++    }
++    auto reflected = JNI_ToReflectedMethod(env, built_class, self_method, JNI_TRUE);
++    auto type = JNI_CallObjectMethod(env, reflected, method_get_return_type);
++    if (!type || !env->IsSameObject(type.get(), built_class)) {
++        LOGE("prefill: generated class did not resolve to itself");
++    }
++}
++
+ std::tuple<jclass, jfieldID, jmethodID, jmethodID> BuildDex(JNIEnv *env, jobject class_loader,
+                                                             std::string_view shorty, bool is_static,
+                                                             std::string_view method_name,
+@@ -437,6 +482,17 @@ std::tuple<jclass, jfieldID, jmethodID, jmethodID> BuildDex(JNIEnv *env, jobject
+     }
+     auto *backup_method = backup_builder.Encode();
+ 
++    // Never called. Its return type is the generated class itself, so that Method.getReturnType()
++    // makes ART resolve that type through the DexCache of the generated dex. See PrefillOwnType.
++    auto self_type = TypeDescriptor::FromClassname(generated_class_name);
++    auto self_builder{cbuilder.CreateMethod(kResolveSelfName, Prototype{self_type})};
++    {
++        LiveRegister zero = self_builder.AllocRegister();
++        self_builder.BuildConst(zero, 0);
++        self_builder.BuildReturn(zero, /*is_object=*/true, false);
++    }
++    self_builder.Encode();
++
+     slicer::MemView image{dex_file.CreateImage()};
+ 
+     jclass target_class = nullptr;
+@@ -896,6 +952,9 @@ using ::lsplant::IsHooked;
+ 
+     JNI_SetStaticObjectField(env, built_class, hooker_field, hooker_object);
+ 
++    // Must stay before DoHook(), which gives the backup a foreign dex_method_index.
++    PrefillOwnType(env, built_class.get());
++
+     if (DoHook(target, hook, backup)) {
+         std::apply(
+             [backup_method, target_method_id = env->FromReflectedMethod(target_method)](auto... v) {

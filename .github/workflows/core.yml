@@ -41,6 +41,9 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
+      - name: Apply LSPlant patch
+        run: git -C external/lsplant apply --verbose "$GITHUB_WORKSPACE/patches/lsplant-prefill-own-type.patch"
+
       # Before anything is built, because it needs nothing but Python and a translator's mistake
       # should not wait twenty minutes to surface. Crowdin owns the content of these files, so what
       # this catches is a bad merge or a line pasted into the wrong language -- both of which have
